@@ -24,6 +24,7 @@ setup(
     },
     entry_points={
         'console_scripts': [
+            'my_controller = controller_pkg.my_controller:main'
         ],
     },
 )

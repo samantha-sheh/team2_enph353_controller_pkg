@@ -1,0 +1,3 @@
+<launch>
+    <node pkg="controller_pkg" exec="controller"/>
+</launch>
