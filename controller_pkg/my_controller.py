@@ -56,30 +56,33 @@ CROSS_TIME = 2.0               # s
 # Second clue board
 BOARD2_DELAY = 4.2             # Seconds of PD after crossing before we look right
 LOOK_TURN_SPEED = 0.4          # rad/s
-LOOK_TIME = 2.2                # s
+BOARD2_LOOK_TIME = 2.2         # Right turn to face board 2 (s)
 
 # Fork and truck
 FORK_AFTER_BOARD = 3           # Count of boards read when we reach the one right before the fork
 TRUCK_MOTION_FRAC = 0.01       # Higher than MOTION_FRAC so the truck far away doesn't count
 TRUCK_QUIET_TIME = 0.5         # s
 TRUCK_TIMEOUT = 16.0           # Just over one 15 s lap
+FORK_APPROACH_TURN_SPEED = 1.0 # rad/s  
+FORK_APPROACH_TURN_TIME = 0.3  # Right turn before driving forward (s)
+FORK_APPROACH_TURN_BACK_TIME = 0.4   # Left turn after driving forward, before waiting for the truck (s)
 FORK_FORWARD_SPEED = 0.65      # m/s
-FORK_APPROACH_TIME = 2.9       # Driving before waiting for the truck (s)
-FORK_FORWARD_TIME = 1.2        # Driving after the truck passes, before turning (s)
+FORK_APPROACH_TIME = 3.4       # Driving straight before waiting for the truck (s)
 FORK_TURN_SPEED = 1.0          # rad/s
-FORK_TURN_TIME = 1.50          # 90 deg = pi/2 rad at 1 rad/s
+FORK_TURN_TIME = 0.90
 
 # Loop exit
-EXIT_DELAY = 13.0              # Seconds of PD after the fork turn before we turn left out of the loop
-EXIT_TURN_TIME = 1.57 / 2      # 45 deg left turn at FORK_TURN_SPEED
+EXIT_DELAY = 13.5              # Seconds of PD after the fork turn before we turn left out of the loop
+EXIT_TURN_TIME = 0.75          # ~45 deg left turn at FORK_TURN_SPEED
 
 # Fourth clue board
-BOARD4_DELAY = 4.0             # Seconds of PD after the exit turn before we look right
+BOARD4_DELAY = 4.3             # Seconds of PD after the exit turn before we look right
+BOARD4_LOOK_TIME = 2.62        # Right turn to face board 4 (s)
 
 # Pink line before the grass
 PINK_LOWER = (140, 100, 100)   # HSV
 PINK_UPPER = (170, 255, 255)
-PINK_FRAC = 0.100              # Fraction of the ROI only
+PINK_FRAC = 0.120              # Fraction of the ROI only
 
 # Timing
 ROUND_LENGTH = 235.0           # End before the 240 s round is over
@@ -126,6 +129,7 @@ class MyControllerNode(Node):
         self.crosswalk_exit_time = None
         self.board2_done = False
         self.look_time = 0.0
+        self.look_duration = 0.0
 
         # Fork memory
         self.boards_read = 0
@@ -187,6 +191,14 @@ class MyControllerNode(Node):
         """
         self.vel_pub.publish(Twist())
 
+    def end_round(self):
+        """!
+        @brief Stops the robot, sends the end-timer message and finishes.
+        """
+        self.stop()
+        self.score_pub.publish(END_TIMER_MSG)
+        self.change_state('DONE')
+
     # ========================================================
     # Main loop: runs every time a camera frame arrives
     # ========================================================
@@ -206,9 +218,7 @@ class MyControllerNode(Node):
             return
 
         if self.now() - self.round_start_time > ROUND_LENGTH:
-            self.stop()
-            self.score_pub.publish(END_TIMER_MSG)
-            self.change_state('DONE')
+            self.end_round()
             return
 
         if self.state == 'DRIVE':
@@ -224,6 +234,7 @@ class MyControllerNode(Node):
             elif self.time_to_look_for_board2():
                 self.stop()
                 self.board2_done = True
+                self.look_duration = BOARD2_LOOK_TIME
                 self.change_state('LOOK_RIGHT')
             elif self.time_to_exit_loop():
                 self.stop()
@@ -232,6 +243,7 @@ class MyControllerNode(Node):
             elif self.time_to_look_for_board4():
                 self.stop()
                 self.board4_done = True
+                self.look_duration = BOARD4_LOOK_TIME
                 self.change_state('LOOK_RIGHT')
             else:
                 self.follow_road(frame)
@@ -242,6 +254,10 @@ class MyControllerNode(Node):
                 clue = self.read_clue(frame)
                 if clue is not None:
                     self.send_clue(clue)
+                else:
+                    found = self.reader.find_board_quad(frame, 0.0)     # Board of any size
+                    area = 'no full board in view' if found is None else f'board found, area {found[1]:.3f}, but no characters read'
+                    self.get_logger().warn(f'Clue read failed (board {self.boards_read + 1}): {area}')
                 self.last_clue_time = self.now()
                 self.boards_read += 1
                 if self.look_time > 0:
@@ -274,7 +290,7 @@ class MyControllerNode(Node):
             twist = Twist()
             twist.angular.z = -LOOK_TURN_SPEED      # negative = turn right, in place
             self.vel_pub.publish(twist)
-            if self.time_in_state() > LOOK_TIME:
+            if self.time_in_state() > self.look_duration:
                 self.look_time = self.time_in_state()
                 self.stop()
                 self.change_state('READ_CLUE')
@@ -289,25 +305,22 @@ class MyControllerNode(Node):
                 self.change_state('DRIVE')
 
         elif self.state == 'FORK_APPROACH':
+            t = self.time_in_state()
             twist = Twist()
-            twist.linear.x = FORK_FORWARD_SPEED
+            if t < FORK_APPROACH_TURN_TIME:
+                twist.angular.z = -FORK_APPROACH_TURN_SPEED     # negative = turn right, in place
+            elif t < FORK_APPROACH_TURN_TIME + FORK_APPROACH_TIME:
+                twist.linear.x = FORK_FORWARD_SPEED
+            elif t < FORK_APPROACH_TURN_TIME + FORK_APPROACH_TIME + FORK_APPROACH_TURN_BACK_TIME:
+                twist.angular.z = FORK_APPROACH_TURN_SPEED      # positive = turn left, in place
+            else:
+                self.last_gray = None                           # forget old frames from before we moved
+                self.change_state('WAIT_FOR_TRUCK')             # twist stays zero, so the robot stops
             self.vel_pub.publish(twist)
-            if self.time_in_state() > FORK_APPROACH_TIME:
-                self.stop()
-                self.last_gray = None               # forget old frames from before we moved
-                self.change_state('WAIT_FOR_TRUCK')
 
         elif self.state == 'WAIT_FOR_TRUCK':
             self.stop()
             if self.truck_just_passed(frame) or self.time_in_state() > TRUCK_TIMEOUT:
-                self.change_state('FORK_FORWARD')
-
-        elif self.state == 'FORK_FORWARD':
-            twist = Twist()
-            twist.linear.x = FORK_FORWARD_SPEED
-            self.vel_pub.publish(twist)
-            if self.time_in_state() > FORK_FORWARD_TIME:
-                self.stop()
                 self.change_state('FORK_TURN')
 
         elif self.state == 'FORK_TURN':
@@ -329,7 +342,7 @@ class MyControllerNode(Node):
                 self.change_state('DRIVE')
 
         elif self.state == 'PINK_STOP':
-            self.stop()                             # Stays here for now
+            self.end_round()                        # Add more sequences here later
 
         self.show_debug(frame)
 
