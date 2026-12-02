@@ -76,13 +76,17 @@ EXIT_DELAY = 13.5              # Seconds of PD after the fork turn before we tur
 EXIT_TURN_TIME = 0.75          # ~45 deg left turn at FORK_TURN_SPEED
 
 # Fourth clue board
-BOARD4_DELAY = 4.3             # Seconds of PD after the exit turn before we look right
-BOARD4_LOOK_TIME = 2.62        # Right turn to face board 4 (s)
+BOARD4_DELAY = 4.5             # Seconds of PD after the exit turn before we look right
+BOARD4_LOOK_TIME = 2.20        # Right turn to face board 4 (s)
 
 # Pink line before the grass
 PINK_LOWER = (140, 100, 100)   # HSV
 PINK_UPPER = (170, 255, 255)
 PINK_FRAC = 0.120              # Fraction of the ROI only
+PINK_FORWARD_SPEED = 1.00      # m/s
+PINK_FORWARD_TIME = 6.0        # s
+PINK_TURN_SPEED = 2.0          # rad/s
+PINK_TURN_TIME = 1.90          # rad
 
 # Timing
 ROUND_LENGTH = 235.0           # End before the 240 s round is over
@@ -145,6 +149,9 @@ class MyControllerNode(Node):
 
         # Fourth board memory
         self.board4_done = False
+
+        # Pink line memory
+        self.pink_done = False
 
         # Load the model
         self.reader = ClueReader(MODEL_PATH)
@@ -231,9 +238,10 @@ class MyControllerNode(Node):
             elif not self.crosswalk_done and self.red_fraction(frame) > RED_FRAC:
                 self.stop()
                 self.change_state('SQUARE_UP')
-            elif self.pink_fraction(frame) > PINK_FRAC:
+            elif not self.pink_done and self.pink_fraction(frame) > PINK_FRAC:
                 self.stop()
-                self.change_state('PINK_STOP')
+                self.pink_done = True
+                self.change_state('PINK_FORWARD')
             elif self.time_to_look_for_board2():
                 self.stop()
                 self.board2_done = True
@@ -267,6 +275,8 @@ class MyControllerNode(Node):
                     self.change_state('TURN_BACK')      # We turned to find this board
                 elif self.boards_read == FORK_AFTER_BOARD:
                     self.change_state('FORK_APPROACH')  # This board is right before the fork
+                elif self.pink_done:
+                    self.end_round()                    # This was the last board
                 else:
                     self.change_state('DRIVE')
  
@@ -344,8 +354,21 @@ class MyControllerNode(Node):
                 self.exit_turn_end_time = self.now()
                 self.change_state('DRIVE')
 
-        elif self.state == 'PINK_STOP':
-            self.end_round()                        # Add more sequences here later
+        elif self.state == 'PINK_FORWARD':
+            twist = Twist()
+            twist.linear.x = PINK_FORWARD_SPEED     # Straight ahead, no steering
+            self.vel_pub.publish(twist)
+            if self.time_in_state() > PINK_FORWARD_TIME:
+                self.stop()
+                self.change_state('PINK_TURN')
+
+        elif self.state == 'PINK_TURN':
+            twist = Twist()
+            twist.angular.z = PINK_TURN_SPEED       # positive = turn left, in place
+            self.vel_pub.publish(twist)
+            if self.time_in_state() > PINK_TURN_TIME:
+                self.stop()
+                self.change_state('READ_CLUE')
 
         self.show_debug(frame)
 
@@ -612,12 +635,12 @@ class MyControllerNode(Node):
         @brief Sends a clue to the score tracker. Only the bottom line (the value) is sent.
         @param clue (top, bottom) text of the board.
         """
-        top, _ = clue
+        top, bottom = clue
         if top in clues:
             self.clue_id += 1
-            msg = String(data=f'{TEAM_NAME},{PASSWORD},{self.clue_id},{clues[top]}')
+            msg = String(data=f'{TEAM_NAME},{PASSWORD},{clues[top]},{bottom}')
             self.score_pub.publish(msg)
-            self.get_logger().info(f'Sent clue {self.clue_id}: {clues[top]} (top read: {top})')
+            self.get_logger().info(f'Sent clue {clues[top]}: {bottom} (top read: {top})')
 
     # ========================================================
     # Debug window
