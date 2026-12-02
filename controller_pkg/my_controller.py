@@ -105,13 +105,20 @@ LAKE_FOLLOW_TIME = 10.5        # PD along the lake path before turning to face t
 LAKE_LOOK_TURN_SPEED = 0.4     # rad/s
 LAKE_LOOK_TIME = 1.2           # Right turn to get the whole sign in view (s)
 
-# Run to the tunnel after the lake board: (forward speed in m/s, turn rate in rad/s, duration in s)
-TUNNEL_MOVES = [
+# Leaving the lake board: (forward speed in m/s, turn rate in rad/s, duration in s). Positive turn rate = left.
+LAKE_EXIT_MOVES = [
     (1.0, 0.0, 1.0),           # Forward a bit
-    (0.0, 1.0, 0.7),           # Turn left
-    (1.0, 0.0, 2.0),           # Forward
-    (0.0, 1.0, 1.0),           # Turn left to face tunnel
-    (1.0, 0.0, 8.2),           # Speed to the base of tunnel
+    (0.0, 1.0, 0.9),           # Turn left
+]
+
+# Pink line before the off road portion
+TUNNEL_PINK_FRAC = 0.05        # Fraction of the ROI only. Lower than PINK_FRAC because this line is short
+TUNNEL_APPROACH_SPEED = 0.65   # m/s
+
+# Run to the tunnel from the pink line
+TUNNEL_MOVES = [
+    (0.0, 1.0, 1.62),          # Turn left 90 deg
+    (2.0, 0.0, 3.2),           # Forward into tunnel
 ]
 
 # Timing
@@ -199,7 +206,6 @@ class MyControllerNode(Node):
         self.start_timer.cancel()
         self.score_pub.publish(START_TIMER_MSG)
         self.round_start_time = self.now()
-        # TODO Read cb1 here?
         self.change_state('DRIVE')
 
     def now(self):
@@ -237,6 +243,23 @@ class MyControllerNode(Node):
         self.stop()
         self.score_pub.publish(END_TIMER_MSG)
         self.change_state('DONE')
+
+    def run_moves(self, moves):
+        """!
+        @brief Drives a list of timed moves one after another, using the time in the current state.
+        @param moves List of (forward speed, turn rate, duration) tuples.
+        @return True once every move is finished (nothing is published then), otherwise False.
+        """
+        t = self.time_in_state()
+        for speed, turn, duration in moves:
+            if t < duration:                            # We are in this move
+                twist = Twist()
+                twist.linear.x = speed
+                twist.angular.z = turn
+                self.vel_pub.publish(twist)
+                return False
+            t -= duration                               # Already finished this move, look at the next one
+        return True
 
     # ========================================================
     # Main loop: runs every time a camera frame arrives
@@ -305,7 +328,7 @@ class MyControllerNode(Node):
                 elif self.boards_read == FORK_AFTER_BOARD:
                     self.change_state('FORK_APPROACH')  # This board is right before the fork
                 elif self.lake_started:
-                    self.change_state('TUNNEL_RUN')     # This was the lake board, now run to the tunnel
+                    self.change_state('LAKE_EXIT')      # This was the lake board, now head for the pink line before the tunnel
                 elif self.pink_done:
                     self.lake_started = True
                     self.change_state('LAKE_SWERVE')    # This was the board after the pink line, now head for the lake
@@ -431,17 +454,26 @@ class MyControllerNode(Node):
                 self.stop()
                 self.change_state('READ_CLUE')          # lake_started is set, so the tunnel run follows this read
 
-        elif self.state == 'TUNNEL_RUN':
-            t = self.time_in_state()
-            for speed, turn, duration in TUNNEL_MOVES:
-                if t < duration:                        # We are in this move
-                    twist = Twist()
-                    twist.linear.x = speed
-                    twist.angular.z = turn
-                    self.vel_pub.publish(twist)
-                    break
-                t -= duration                           # Already finished this move, look at the next one
+        elif self.state == 'LAKE_EXIT':
+            if self.run_moves(LAKE_EXIT_MOVES):
+                self.change_state('TUNNEL_APPROACH')
+
+        elif self.state == 'TUNNEL_APPROACH':
+            if self.pink_fraction(frame) > TUNNEL_PINK_FRAC:
+                self.stop()
+                self.change_state('TUNNEL_SQUARE_UP')
             else:
+                twist = Twist()
+                twist.linear.x = TUNNEL_APPROACH_SPEED  # Straight ahead until we see the pink line
+                self.vel_pub.publish(twist)
+
+        elif self.state == 'TUNNEL_SQUARE_UP':
+            if self.square_up_to_pink(frame):
+                self.stop()
+                self.change_state('TUNNEL_RUN')
+
+        elif self.state == 'TUNNEL_RUN':
+            if self.run_moves(TUNNEL_MOVES):
                 self.end_round()                        # Finished every move, we are at the tunnel
 
         self.show_debug(frame)
@@ -608,17 +640,54 @@ class MyControllerNode(Node):
     # Pink line
     # ========================================================
 
+    def pink_mask(self, frame):
+        """!
+        @brief Finds the pink line in the bottom of the image.
+        @param frame BGR image.
+        @return Black/white mask of the ROI (white = pink).
+        """
+        height = frame.shape[0]
+        roi = frame[int(height * ROI_FRAC):, :]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        return cv2.inRange(hsv, PINK_LOWER, PINK_UPPER)
+
     def pink_fraction(self, frame):
         """!
         @brief Measures how much of the ROI is pink.
         @param frame BGR image.
         @return Fraction of ROI pixels that are pink (0 to 1).
         """
-        height = frame.shape[0]
-        roi = frame[int(height * ROI_FRAC):, :]
-        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        mask = cv2.inRange(hsv, PINK_LOWER, PINK_UPPER)
+        mask = self.pink_mask(frame)
         return np.count_nonzero(mask) / mask.size
+
+    def pink_line_slope(self, frame):
+        """!
+        @brief Measures how tilted the pink line looks, same as red_line_slope.
+        @param frame BGR image.
+        @return Slope of the line (0 = level). None if there isn't enough pink to tell.
+        """
+        ys, xs = np.nonzero(self.pink_mask(frame))
+        if len(xs) < 50:
+            return None
+
+        slope, b = np.polyfit(xs, ys, 1)
+        return slope
+
+    def square_up_to_pink(self, frame):
+        """!
+        @brief Turns in place so the robot faces straight across the pink line.
+        @param frame BGR image.
+        @return True once the line is level (or can't be seen).
+        """
+        slope = self.pink_line_slope(frame)
+        if slope is None or abs(slope) < ALIGN_TOLERANCE:
+            return True
+
+        # Angled right (slope < 0) -> turn left (positive angular.z), and vice versa
+        twist = Twist()
+        twist.angular.z = -ALIGN_KP * slope
+        self.vel_pub.publish(twist)
+        return False
 
     # ========================================================
     # Pedestrian
@@ -800,14 +869,14 @@ class MyControllerNode(Node):
         lines = [
             f'{self.state}  ({self.time_in_state():.1f} s)   since crossing: {since_cross} (look at {BOARD2_DELAY})',
             f'blue: {self.blue_fraction(frame):.3f} (stop at {BLUE_FRAC})',
-            f'pink: {self.pink_fraction(frame):.3f} (stop at {PINK_FRAC})',
+            f'pink: {self.pink_fraction(frame):.3f} (stop at {TUNNEL_PINK_FRAC if self.lake_started else PINK_FRAC})',
             #f'red: {self.red_fraction(frame):.3f} (stop at {RED_FRAC})',
             #f'red slope: {slope_text} (square below {ALIGN_TOLERANCE})',
-            f'motion: {self.motion:.4f} (ped above {MOTION_FRAC}, truck above {TRUCK_MOTION_FRAC})',
+            #f'motion: {self.motion:.4f} (ped above {MOTION_FRAC}, truck above {TRUCK_MOTION_FRAC})',
             f'seen ped: {self.saw_pedestrian}  seen truck: {self.saw_truck}',
             f'boards read: {self.boards_read}',
-            f'on loop: {on_loop} (exit at {EXIT_DELAY})',
-            f'since exit turn: {since_exit} (look at {BOARD4_DELAY})',
+            #f'on loop: {on_loop} (exit at {EXIT_DELAY})',
+            #f'since exit turn: {since_exit} (look at {BOARD4_DELAY})',
         ]
         for i, text in enumerate(lines):
             cv2.putText(image, text, (10, 30 + 30 * i),
