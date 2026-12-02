@@ -11,6 +11,11 @@ Usage:
 import cv2
 import numpy as np
 
+# Gray panel inset inside the blue border, as a fraction of the board size.
+# Tune on a clean straight-on board: panel_width / board_width, etc.
+PANEL_MARGIN_X = 0.12
+PANEL_MARGIN_Y = 0.08
+
 # Prefer the lightweight runtime if installed (pip install tflite-runtime),
 # otherwise fall back to the interpreter that ships with full TensorFlow.
 try:
@@ -63,6 +68,10 @@ class ClueReader:
 
         self.dst = np.array([[0, 0], [BOARD_W, 0], [BOARD_W, BOARD_H], [0, BOARD_H]], np.float32)
 
+        mx, my = PANEL_MARGIN_X * BOARD_W, PANEL_MARGIN_Y * BOARD_H
+        self.panel_dst = np.array([[mx, my], [BOARD_W - mx, my],
+                                [BOARD_W - mx, BOARD_H - my], [mx, BOARD_H - my]], np.float32)
+
     # ----------------------------------------------------------
     # Step 1: find and straighten the board
     # ----------------------------------------------------------
@@ -98,13 +107,54 @@ class ClueReader:
             return None
         return best, best_area / (h * w)
 
+    #If blue fails, look for grey rectangle
+    def find_panel_quad(self, img, min_area_frac=MIN_AREA_FRAC):
+        """
+        Fallback: finds the gray panel as a HOLE inside a blue blob. Immune to other
+        blue boards touching the outer border. Returns 4 corners or None.
+        """
+        h, w = img.shape[:2]
+        min_area = 0.4 * min_area_frac * h * w          # panel is smaller than the board
+
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, LOWER_BLUE, UPPER_BLUE)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+        cnts, hier = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        if hier is None:
+            return None
+        hier = hier[0]
+
+        best, best_area = None, 0.0
+        for i, c in enumerate(cnts):
+            parent = hier[i][3]
+            if parent == -1:                              # only look at holes
+                continue
+            area = cv2.contourArea(c)
+            if area < min_area or area <= best_area:
+                continue
+
+            # the blue blob around the hole must not be clipped by the frame edge
+            x, y, bw, bh = cv2.boundingRect(cnts[parent])
+            if x <= 2 or y <= 2 or x + bw >= w - 2 or y + bh >= h - 2:
+                continue
+
+            hull = cv2.convexHull(c)
+            approx = cv2.approxPolyDP(hull, 0.03 * cv2.arcLength(hull, True), True)
+            if len(approx) != 4:
+                continue
+            best, best_area = approx, area
+        return best
+
     def find_board(self, img):
         """Returns the straightened board (BOARD_H x BOARD_W BGR), or None."""
         found = self.find_board_quad(img)
-        if found is None:
-            return None
-        quad, _ = found
-        M = cv2.getPerspectiveTransform(order_corners(quad), self.dst)
+        if found is not None:
+            M = cv2.getPerspectiveTransform(order_corners(found[0]), self.dst)
+        else:
+            panel = self.find_panel_quad(img)             # board merged with another one
+            if panel is None:
+                return None
+            M = cv2.getPerspectiveTransform(order_corners(panel), self.panel_dst)
         return cv2.warpPerspective(img, M, (BOARD_W, BOARD_H))
 
     # ----------------------------------------------------------
