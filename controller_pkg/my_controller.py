@@ -89,6 +89,31 @@ PINK_FORWARD_TIME = 6.5        # s
 PINK_TURN_SPEED = 2.0          # rad/s
 PINK_TURN_TIME = 1.90          # rad
 
+# Lake path
+LAKE_TURN_SPEED = 1.0          # rad/s
+LAKE_TURN1_TIME = 0.96         # Right turn toward the start of the path (s), about 55 deg
+LAKE_FORWARD_SPEED = 0.65      # m/s
+LAKE_FORWARD_TIME = 3.8        # Drive toward the start of the path (s)
+LAKE_TURN2_TIME = 0.96         # Second right turn to face along the path (s), about 35 deg
+LAKE_ROI_FRAC = 0.90           # Fraction of the image (from the top) that is cut off before looking for the lake path
+GRASS_LOWER = (15, 60, 90)     # HSV, green/brown path
+GRASS_UPPER = (45, 255, 255)
+LAKE_KP = 4.0
+LAKE_KD = 0.0
+LAKE_SPEED = 0.65              # m/s
+LAKE_FOLLOW_TIME = 10.5        # PD along the lake path before turning to face the sign (s)
+LAKE_LOOK_TURN_SPEED = 0.4     # rad/s
+LAKE_LOOK_TIME = 1.2           # Right turn to get the whole sign in view (s)
+
+# Run to the tunnel after the lake board: (forward speed in m/s, turn rate in rad/s, duration in s)
+TUNNEL_MOVES = [
+    (1.0, 0.0, 1.0),           # Forward a bit
+    (0.0, 1.0, 0.7),           # Turn left
+    (1.0, 0.0, 2.0),           # Forward
+    (0.0, 1.0, 1.0),           # Turn left to face tunnel
+    (1.0, 0.0, 8.2),           # Speed to the base of tunnel
+]
+
 # Timing
 ROUND_LENGTH = 235.0           # End before the 240 s round is over
 
@@ -153,6 +178,9 @@ class MyControllerNode(Node):
 
         # Pink line memory
         self.pink_done = False
+
+        # Lake memory
+        self.lake_started = False
 
         # Load the model
         self.reader = ClueReader(MODEL_PATH)
@@ -276,8 +304,11 @@ class MyControllerNode(Node):
                     self.change_state('TURN_BACK')      # We turned to find this board
                 elif self.boards_read == FORK_AFTER_BOARD:
                     self.change_state('FORK_APPROACH')  # This board is right before the fork
+                elif self.lake_started:
+                    self.change_state('TUNNEL_RUN')     # This was the lake board, now run to the tunnel
                 elif self.pink_done:
-                    self.end_round()                    # This was the last board
+                    self.lake_started = True
+                    self.change_state('LAKE_SWERVE')    # This was the board after the pink line, now head for the lake
                 else:
                     self.change_state('DRIVE')
  
@@ -372,6 +403,47 @@ class MyControllerNode(Node):
                 self.stop()
                 self.change_state('READ_CLUE')
 
+        elif self.state == 'LAKE_SWERVE':
+            t = self.time_in_state()
+            twist = Twist()
+            if t < LAKE_TURN1_TIME:
+                twist.angular.z = -LAKE_TURN_SPEED      # negative = turn right, in place
+            elif t < LAKE_TURN1_TIME + LAKE_FORWARD_TIME:
+                twist.linear.x = LAKE_FORWARD_SPEED
+            elif t < LAKE_TURN1_TIME + LAKE_FORWARD_TIME + LAKE_TURN2_TIME:
+                twist.angular.z = -LAKE_TURN_SPEED      # negative = turn right, in place
+            else:
+                self.change_state('LAKE_FOLLOW')        # twist stays zero for this one frame
+            self.vel_pub.publish(twist)
+
+        elif self.state == 'LAKE_FOLLOW':
+            if self.time_in_state() > LAKE_FOLLOW_TIME:
+                self.stop()
+                self.change_state('LAKE_LOOK')
+            else:
+                self.follow_lake(frame)
+
+        elif self.state == 'LAKE_LOOK':
+            twist = Twist()
+            twist.angular.z = -LAKE_LOOK_TURN_SPEED     # negative = turn right, in place
+            self.vel_pub.publish(twist)
+            if self.time_in_state() > LAKE_LOOK_TIME:
+                self.stop()
+                self.change_state('READ_CLUE')          # lake_started is set, so the tunnel run follows this read
+
+        elif self.state == 'TUNNEL_RUN':
+            t = self.time_in_state()
+            for speed, turn, duration in TUNNEL_MOVES:
+                if t < duration:                        # We are in this move
+                    twist = Twist()
+                    twist.linear.x = speed
+                    twist.angular.z = turn
+                    self.vel_pub.publish(twist)
+                    break
+                t -= duration                           # Already finished this move, look at the next one
+            else:
+                self.end_round()                        # Finished every move, we are at the tunnel
+
         self.show_debug(frame)
 
     # ========================================================
@@ -420,6 +492,58 @@ class MyControllerNode(Node):
 
         twist = Twist()
         twist.linear.x = SPEED
+        twist.angular.z = p_term + d_term
+        self.vel_pub.publish(twist)
+
+    # ========================================================
+    # Lake path
+    # ========================================================
+
+    def find_grass_center(self, frame):
+        """!
+        @brief Finds the x position of the center of the grass path.
+        @param frame BGR image.
+        @return (center_x, mask). center_x is None if no grass is visible.
+        """
+        height = frame.shape[0]
+        roi = frame[int(height * LAKE_ROI_FRAC):, :]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, GRASS_LOWER, GRASS_UPPER)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))   # remove specks
+
+        M = cv2.moments(mask)
+        if M['m00'] == 0:
+            return None, mask
+        center_x = M['m10'] / M['m00']
+        return center_x, mask
+
+    def follow_lake(self, frame):
+        """!
+        @brief Steers toward the grass center using a PD controller, same as follow_road
+               but with the lake gains and speed. The lakes on both sides of the path
+               keep the grass center in the middle of the image when we are centered.
+        @param frame BGR image.
+        """
+        grass_x, mask = self.find_grass_center(frame)
+
+        if grass_x is None:
+            self.get_logger().warn('No grass found, keeping last command')
+            return
+
+        # Positive error = grass is left of the image center = turn left
+        image_center = frame.shape[1] / 2
+        error = (image_center - grass_x) / image_center
+
+        now = self.now()
+        dt = now - self.last_time if self.last_time is not None else 0.0
+        self.last_time = now
+
+        p_term = LAKE_KP * error
+        d_term = LAKE_KD * (error - self.last_error) / dt if dt > 0 else 0.0
+        self.last_error = error
+
+        twist = Twist()
+        twist.linear.x = LAKE_SPEED
         twist.angular.z = p_term + d_term
         self.vel_pub.publish(twist)
 
@@ -651,16 +775,21 @@ class MyControllerNode(Node):
     def show_debug(self, frame):
         """!
         @brief Shows the camera with the state, the blue and red amounts, the red
-               line slope, the ROI line and the road center (blue dot).
+               line slope, the ROI line and the road center (blue dot). In LAKE_FOLLOW the
+               ROI line and the blue dot are for the grass path instead.
         """
         image = frame.copy()
         height = image.shape[0]
-        roi_top = int(height * ROI_FRAC)
-        road_x, mask = self.find_road_center(frame)
+        if self.state == 'LAKE_FOLLOW':
+            roi_top = int(height * LAKE_ROI_FRAC)
+            center_x, mask = self.find_grass_center(frame)
+        else:
+            roi_top = int(height * ROI_FRAC)
+            center_x, mask = self.find_road_center(frame)
  
         cv2.line(image, (0, roi_top), (image.shape[1], roi_top), (0, 255, 255), 1)
-        if road_x is not None:
-            cv2.circle(image, (int(road_x), (roi_top + height) // 2), 10, (255, 0, 0), -1)
+        if center_x is not None:
+            cv2.circle(image, (int(center_x), (roi_top + height) // 2), 10, (255, 0, 0), -1)
  
         slope = self.red_line_slope(frame)
         slope_text = 'none' if slope is None else f'{slope:.3f}'
@@ -685,7 +814,7 @@ class MyControllerNode(Node):
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
  
         cv2.imshow('camera', image)
-        #cv2.imshow('road mask', mask)
+        #cv2.imshow('mask', mask)               # road mask, or the grass mask in LAKE_FOLLOW
         cv2.waitKey(1)
 
 def main(args=None):
