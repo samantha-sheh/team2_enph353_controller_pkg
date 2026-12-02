@@ -84,7 +84,8 @@ PINK_LOWER = (140, 100, 100)   # HSV
 PINK_UPPER = (170, 255, 255)
 PINK_FRAC = 0.120              # Fraction of the ROI only
 PINK_FORWARD_SPEED = 1.00      # m/s
-PINK_FORWARD_TIME = 6.0        # s
+PINK_FORWARD_TURN_SPEED = -0.04
+PINK_FORWARD_TIME = 6.5        # s
 PINK_TURN_SPEED = 2.0          # rad/s
 PINK_TURN_TIME = 1.90          # rad
 
@@ -356,7 +357,8 @@ class MyControllerNode(Node):
 
         elif self.state == 'PINK_FORWARD':
             twist = Twist()
-            twist.linear.x = PINK_FORWARD_SPEED     # Straight ahead, no steering
+            twist.linear.x = PINK_FORWARD_SPEED     # Straight ahead
+            twist.angular.z = PINK_FORWARD_TURN_SPEED  # Slightly right
             self.vel_pub.publish(twist)
             if self.time_in_state() > PINK_FORWARD_TIME:
                 self.stop()
