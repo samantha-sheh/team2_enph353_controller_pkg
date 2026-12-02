@@ -16,8 +16,15 @@ from std_msgs.msg import String
 from controller_pkg.clue_reader import ClueReader
 from controller_pkg.respawn import respawn
 
+# ===========================================================================================
+# TEMPORARY TEST SWITCH
+#   True  = skip the course: at the start, respawn to the pink line and go straight to clue board 7 and the mountain
+#   False = normal full run from the start (this is the original behavior)
+# ===========================================================================================
+TEST_START_AT_BOARD7 = False
+
 # Clue Reader Variables
-MODEL_PATH = '//home/fizzer/2026_competition_ws/src/team2_enph353_controller_pkg/controller_pkg/conv_model.tflite'     
+MODEL_PATH = '//home/fizzer/2026_competition_ws/src/controller_pkg/controller_pkg/conv_model.tflite'     
 CLUE_SETTLE_TIME = 0.5  # Wait time before reading clue
 
 # Score tracker
@@ -122,6 +129,23 @@ TUNNEL_MOVES = [
     (2.0, 0.0, 3.2),           # Forward into tunnel
 ]
 
+# Clue board 7, read from the pink line before the mountain
+BOARD7_TURN_SPEED = 1.0        # rad/s
+BOARD7_TURN_TIME = 0.85        # Turn to face board 7 and back again, about 45 deg (s)
+BOARD7_TURN_BACK_TIME = 0.77
+
+MOUNTAIN_MOVES = [
+    (1.0, 0.0, 9.46),      # West 1
+    (0.0, 1.0, 1.60),      # Left 90 deg, now facing south
+    (1.0, 0.0, 7.00),      # South down the west side, about 1 m, level with the board
+    (0.0, 1.0, 1.60),      # Left 90 deg
+    (1.0, 0.0, 4.80),
+    (0.0, 1.0, 1.58),      # Left 90 deg
+    (1.0, 0.0, 4.72),
+    (0.0, 1.0, 1.58),      # Left 90 deg
+    (1.0, 0.0, 1.10),
+]
+
 # Timing
 ROUND_LENGTH = 235.0           # End before the 240 s round is over
 
@@ -190,6 +214,12 @@ class MyControllerNode(Node):
         # Lake memory
         self.lake_started = False
 
+        # Board 7 memory
+        self.board7_started = False
+
+        # Mountain memory
+        self.mountain_done = False
+
         # Load the model
         self.reader = ClueReader(MODEL_PATH)
 
@@ -207,7 +237,13 @@ class MyControllerNode(Node):
         self.start_timer.cancel()
         self.score_pub.publish(START_TIMER_MSG)
         self.round_start_time = self.now()
-        self.change_state('DRIVE')
+        if TEST_START_AT_BOARD7:
+            self.do_respawn("line_3")
+            self.stop()
+            self.board7_started = True
+            self.change_state('BOARD7_LOOK')
+        else:
+            self.change_state('DRIVE')
 
     def now(self):
         """!
@@ -330,6 +366,10 @@ class MyControllerNode(Node):
                 self.boards_read += 1
                 if self.look_time > 0:
                     self.change_state('TURN_BACK')      # We turned to find this board
+                elif self.mountain_done:
+                    self.end_round()                    # This was the last board
+                elif self.board7_started:
+                    self.change_state('BOARD7_TURN_BACK')   # This was board 7, now turn back and start the mountain
                 elif self.boards_read == FORK_AFTER_BOARD:
                     self.change_state('FORK_APPROACH')  # This board is right before the fork
                 elif self.lake_started:
@@ -480,8 +520,32 @@ class MyControllerNode(Node):
         elif self.state == 'TUNNEL_RUN':
             if self.run_moves(TUNNEL_MOVES):
                 self.do_respawn("line_3")
-                                       # Finished every move, we are at the tunnel
+                self.stop()                             # Don't keep the last move's speed after the respawn
+                self.board7_started = True
+                self.change_state('BOARD7_LOOK')
 
+        elif self.state == 'BOARD7_LOOK':
+            twist = Twist()
+            twist.angular.z = BOARD7_TURN_SPEED         # positive = turn left, in place
+            self.vel_pub.publish(twist)
+            if self.time_in_state() > BOARD7_TURN_TIME:
+                self.stop()
+                self.change_state('READ_CLUE')
+
+        elif self.state == 'BOARD7_TURN_BACK':
+            twist = Twist()
+            twist.angular.z = -BOARD7_TURN_SPEED        # negative = turn right, in place
+            self.vel_pub.publish(twist)
+            if self.time_in_state() > BOARD7_TURN_BACK_TIME:
+                self.stop()
+                self.change_state('MOUNTAIN_RUN')
+
+        elif self.state == 'MOUNTAIN_RUN':
+            if self.run_moves(MOUNTAIN_MOVES):
+                self.stop()
+                self.mountain_done = True
+                self.change_state('READ_CLUE')          # Read the last board, then the round ends
+        
         self.show_debug(frame)
 
     # ========================================================
