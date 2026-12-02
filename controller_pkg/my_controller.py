@@ -14,9 +14,10 @@ from geometry_msgs.msg import Twist
 from cv_bridge import CvBridge, CvBridgeError
 from std_msgs.msg import String
 from controller_pkg.clue_reader import ClueReader
+from controller_pkg.respawn import respawn
 
 # Clue Reader Variables
-MODEL_PATH = '/home/fizzer/2026_competition_ws/src/controller_pkg/controller_pkg/conv_model.tflite'     
+MODEL_PATH = '//home/fizzer/2026_competition_ws/src/team2_enph353_controller_pkg/controller_pkg/conv_model.tflite'     
 CLUE_SETTLE_TIME = 0.5  # Wait time before reading clue
 
 # Score tracker
@@ -261,6 +262,10 @@ class MyControllerNode(Node):
             t -= duration                               # Already finished this move, look at the next one
         return True
 
+    def do_respawn(self, name="line_1"):
+        ok = respawn(name)
+        self.get_logger().info(f"respawn {name}: {ok}")
+
     # ========================================================
     # Main loop: runs every time a camera frame arrives
     # ========================================================
@@ -474,7 +479,8 @@ class MyControllerNode(Node):
 
         elif self.state == 'TUNNEL_RUN':
             if self.run_moves(TUNNEL_MOVES):
-                self.end_round()                        # Finished every move, we are at the tunnel
+                self.do_respawn("line_3")
+                                       # Finished every move, we are at the tunnel
 
         self.show_debug(frame)
 
