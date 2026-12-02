@@ -87,6 +87,9 @@ PINK_FRAC = 0.120              # Fraction of the ROI only
 # Timing
 ROUND_LENGTH = 235.0           # End before the 240 s round is over
 
+# CLUE IDS
+clues = {"SIZE": 1, "VICTIM": 2, "CRIME" : 3, "TIME" : 4, "PLACE" : 5, "MOTIVE": 6, "WEAPON": 7, "BANDIT": 8}
+
 
 class MyControllerNode(Node):
     """!
@@ -609,11 +612,12 @@ class MyControllerNode(Node):
         @brief Sends a clue to the score tracker. Only the bottom line (the value) is sent.
         @param clue (top, bottom) text of the board.
         """
-        top, bottom = clue
-        self.clue_id += 1
-        msg = String(data=f'{TEAM_NAME},{PASSWORD},{self.clue_id},{bottom}')
-        self.score_pub.publish(msg)
-        self.get_logger().info(f'Sent clue {self.clue_id}: {bottom} (top read: {top})')
+        top, _ = clue
+        if top in clues:
+            self.clue_id += 1
+            msg = String(data=f'{TEAM_NAME},{PASSWORD},{self.clue_id},{clues[top]}')
+            self.score_pub.publish(msg)
+            self.get_logger().info(f'Sent clue {self.clue_id}: {clues[top]} (top read: {top})')
 
     # ========================================================
     # Debug window
