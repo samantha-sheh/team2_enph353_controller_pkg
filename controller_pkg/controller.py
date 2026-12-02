@@ -1,0 +1,628 @@
+#!/usr/bin/env python3
+"""!
+@file my_controller.py
+@brief Drives the robot! TODO documentation
+"""
+
+import numpy as np
+import rclpy
+import cv2
+from rclpy.node import Node
+from rclpy.parameter import Parameter
+from sensor_msgs.msg import Image
+from geometry_msgs.msg import Twist
+from cv_bridge import CvBridge, CvBridgeError
+from std_msgs.msg import String
+from controller_pkg.clue_reader import ClueReader
+
+# Clue Reader Variables
+MODEL_PATH = '/home/fizzer/2026_competition_ws/src/team2_enph353_controller_pkg/controller_pkg/conv_model.tflite'
+BOARD_STOP_AREA_FRAC = 0.1
+BOARD_LOOK_AREA_FRAC = 0.01       
+CLUE_SETTLE_TIME = 0.5 #Retry after 0.5s, give up after 2.0s        
+
+# Score tracker
+TEAM_NAME = 'TeamName'
+PASSWORD = 'password'
+START_TIMER_MSG = String(data=f'{TEAM_NAME},{PASSWORD},0,NA')
+END_TIMER_MSG = String(data=f'{TEAM_NAME},{PASSWORD},-1,NA')
+
+# Road following
+ROI_FRAC = 0.62                # Fraction of the image (from the top) that is cut off before looking for road
+ROAD_LOWER = (0, 0, 50)        # HSV
+ROAD_UPPER = (180, 40, 130)
+KP = 3.20
+KD = 0.55
+SPEED = 0.65                   # m/s
+
+# Clue boards
+BLUE_LOWER = (110, 150, 50)    # HSV
+BLUE_UPPER = (130, 255, 255)
+CLUE_READ_TIME = 2.0           # s
+CLUE_COOLDOWN = 5.0            # Ignore blue this long after reading a board (s)
+
+# Red line before the crosswalk
+RED_LOWER = (0, 150, 100)      # HSV
+RED_UPPER = (10, 255, 255)
+RED_FRAC = 0.100               # Fraction of the ROI only
+ALIGN_KP = 13.0
+ALIGN_TOLERANCE = 0.005        # Red line slope that counts as level
+
+# Pedestrian and crossing
+MOTION_FRAC = 0.001            # Fraction of the image that must change to count as movement
+QUIET_TIME = 0.3               # Must be still this long after movement before we go (s)
+CROSS_SPEED = 4.0              # m/s
+CROSS_TIME = 2.0               # s
+
+# Second clue board
+BOARD2_DELAY = 4.2             # Seconds of PD after crossing before we look right
+LOOK_TURN_SPEED = 0.4          # rad/s
+LOOK_MAX_TIME = 2.0            # s
+
+# Fork and truck
+FORK_AFTER_BOARD = 3           # Count of boards read when we reach the one right before the fork
+TRUCK_MOTION_FRAC = 0.01       # Higher than MOTION_FRAC so the truck far away doesn't count
+TRUCK_QUIET_TIME = 0.5         # s
+TRUCK_TIMEOUT = 16.0           # Just over one 15 s lap
+FORK_FORWARD_SPEED = 0.65      # m/s
+FORK_APPROACH_TIME = 2.9       # Driving before waiting for the truck (s)
+FORK_FORWARD_TIME = 0.7        # Driving after the truck passes, before turning (s)
+FORK_TURN_SPEED = 1.0          # rad/s
+FORK_TURN_TIME = 1.57          # 90 degrees = pi/2 rad at 1 rad/s
+
+# Loop exit
+EXIT_DELAY = 13.0              # Seconds of PD after the fork turn before we turn left out of the loop
+EXIT_TURN_TIME = 1.57          # Same 90 degree left turn as the fork, at FORK_TURN_SPEED
+
+# Timing
+ROUND_LENGTH = 235.0           # End before the 240 s round is over
+
+
+class MyControllerNode(Node):
+    """!
+    @brief ROS 2 node that drives the robot through the competition course.
+    """
+
+    def __init__(self):
+        """!
+        @brief Creates publishers and subscribers; starts timer.
+        """
+        super().__init__(node_name='my_controller_node',
+                         parameter_overrides=[Parameter('use_sim_time', Parameter.Type.BOOL, True)])
+        self.bridge = CvBridge()
+
+        self.vel_pub = self.create_publisher(Twist, '/cmd_vel', 1)
+        self.score_pub = self.create_publisher(String, '/score_tracker', 1)
+        self.image_sub = self.create_subscription(Image, '/camera/image_raw', self.callback, 1)
+
+        # States
+        self.state = 'WAITING'
+        self.state_start_time = 0.0
+        self.round_start_time = 0.0
+
+        # PD memory
+        self.last_error = 0.0
+        self.last_time = None
+
+        # Clue memory
+        self.clue_id = 0
+        self.last_clue_time = -100.0
+
+        # Crosswalk memory
+        self.crosswalk_done = False
+        self.last_gray = None
+        self.motion = 0.0
+        self.saw_pedestrian = False
+        self.last_motion_time = 0.0 
+
+        # Second board memory
+        self.crosswalk_exit_time = None
+        self.board2_done = False
+        self.look_time = 0.0
+
+        # Fork memory
+        self.boards_read = 0
+        self.saw_truck = False
+
+        # Loop exit memory
+        self.loop_start_time = None
+        self.exit_done = False
+
+        # Load the model (takes some time)
+        self.reader = ClueReader(MODEL_PATH)
+
+        # Start the round after 1 s so the publishers have time to connect
+        self.start_timer = self.create_timer(1.0, self.start_round)
+
+    # ========================================================
+    # Helpers
+    # ========================================================
+
+    def start_round(self):
+        """!
+        @brief Runs once at the start: sends the start-timer message and begins driving.
+        """
+        self.start_timer.cancel()
+        self.score_pub.publish(START_TIMER_MSG)
+        self.round_start_time = self.now()
+        # TODO Read cb1 here?
+        self.change_state('DRIVE')
+
+    def now(self):
+        """!
+        @brief Returns the current simulation time in seconds.
+        """
+        return self.get_clock().now().nanoseconds / 1e9
+
+    def change_state(self, new_state):
+        """!
+        @brief Switches to a new state and remembers when it happened.
+        @param new_state Name of the new state.
+        """
+        self.get_logger().info(f'{self.state} -> {new_state}')
+        self.state = new_state
+        self.state_start_time = self.now()
+        self.last_error = 0.0
+
+    def time_in_state(self):
+        """!
+        @brief Returns how many seconds we have been in the current state.
+        """
+        return self.now() - self.state_start_time
+
+    def stop(self):
+        """!
+        @brief Stops the robot.
+        """
+        self.vel_pub.publish(Twist())
+
+    # ========================================================
+    # Main loop: runs every time a camera frame arrives
+    # ========================================================
+
+    def callback(self, msg):
+        """!
+        @brief Runs on every camera frame: decides what to do and sends a command.
+        @param msg The ROS image message from the camera.
+        """
+        if self.state in ('WAITING', 'DONE'):
+            return
+
+        try:
+            frame = self.bridge.imgmsg_to_cv2(msg, 'bgr8')
+        except CvBridgeError as e:
+            self.get_logger().error(str(e))
+            return
+
+        if self.now() - self.round_start_time > ROUND_LENGTH:
+            self.stop()
+            self.score_pub.publish(END_TIMER_MSG)
+            self.change_state('DONE')
+            return
+
+        if self.state == 'DRIVE':
+            if self.sees_clue_board(frame):
+                self.stop()
+                self.change_state('READ_CLUE')
+            elif not self.crosswalk_done and self.red_fraction(frame) > RED_FRAC:
+                self.stop()
+                self.change_state('SQUARE_UP')
+            elif self.time_to_look_for_board2():
+                self.stop()
+                self.board2_done = True
+                self.change_state('LOOK_RIGHT')
+            elif self.time_to_exit_loop():
+                self.stop()
+                self.exit_done = True
+                self.change_state('EXIT_TURN')
+            else:
+                self.follow_road(frame)
+ 
+        elif self.state == 'READ_CLUE':
+            self.stop()
+            t = self.time_in_state()
+            if t > CLUE_SETTLE_TIME:
+                clue = self.read_clue(frame)
+                if clue is not None or t > CLUE_READ_TIME:
+                    if clue is not None:
+                        self.send_clue(clue)
+                    self.last_clue_time = self.now()
+                    self.boards_read += 1
+                    if self.look_time > 0:
+                        self.change_state('TURN_BACK')      # We turned to find this board
+                    elif self.boards_read == FORK_AFTER_BOARD:
+                        self.change_state('FORK_APPROACH')  # this board is right before the fork
+                    else:
+                        self.change_state('DRIVE')
+ 
+        elif self.state == 'SQUARE_UP':
+            if self.square_up(frame):
+                self.stop()
+                self.change_state('AT_CROSSWALK')
+ 
+        elif self.state == 'AT_CROSSWALK':
+            self.stop()
+            if self.pedestrian_just_crossed(frame):
+                self.change_state('CROSS')
+ 
+        elif self.state == 'CROSS':
+            twist = Twist()
+            twist.linear.x = CROSS_SPEED        # Straight ahead, no steering
+            self.vel_pub.publish(twist)
+            if self.time_in_state() > CROSS_TIME:
+                self.crosswalk_done = True
+                self.crosswalk_exit_time = self.now()
+                self.change_state('DRIVE')
+
+        elif self.state == 'LOOK_RIGHT':
+            twist = Twist()
+            twist.angular.z = -LOOK_TURN_SPEED      # negative = turn right, in place
+            self.vel_pub.publish(twist)
+            if self.board_in_view(frame, BOARD_LOOK_AREA_FRAC):
+                self.look_time = self.time_in_state()
+                self.stop()
+                self.change_state('READ_CLUE')
+            elif self.time_in_state() > LOOK_MAX_TIME:
+                self.look_time = self.time_in_state()
+                self.change_state('TURN_BACK')      # didn't find it, turn back anyway
+
+        elif self.state == 'TURN_BACK':
+            twist = Twist()
+            twist.angular.z = LOOK_TURN_SPEED       # positive = turn left, in place
+            self.vel_pub.publish(twist)
+            if self.time_in_state() > self.look_time:
+                self.look_time = 0.0
+                self.stop()
+                self.change_state('DRIVE')
+
+        elif self.state == 'FORK_APPROACH':
+            twist = Twist()
+            twist.linear.x = FORK_FORWARD_SPEED
+            self.vel_pub.publish(twist)
+            if self.time_in_state() > FORK_APPROACH_TIME:
+                self.stop()
+                self.last_gray = None               # forget old frames from before we moved
+                self.change_state('WAIT_FOR_TRUCK')
+
+        elif self.state == 'WAIT_FOR_TRUCK':
+            self.stop()
+            if self.truck_just_passed(frame) or self.time_in_state() > TRUCK_TIMEOUT:
+                self.change_state('FORK_FORWARD')
+
+        elif self.state == 'FORK_FORWARD':
+            twist = Twist()
+            twist.linear.x = FORK_FORWARD_SPEED
+            self.vel_pub.publish(twist)
+            if self.time_in_state() > FORK_FORWARD_TIME:
+                self.stop()
+                self.change_state('FORK_TURN')
+
+        elif self.state == 'FORK_TURN':
+            twist = Twist()
+            twist.angular.z = FORK_TURN_SPEED       # positive = turn left, in place
+            self.vel_pub.publish(twist)
+            if self.time_in_state() > FORK_TURN_TIME:
+                self.stop()
+                self.loop_start_time = self.now()
+                self.change_state('DRIVE')
+
+        elif self.state == 'EXIT_TURN':
+            twist = Twist()
+            twist.angular.z = FORK_TURN_SPEED       # positive = turn left, in place
+            self.vel_pub.publish(twist)
+            if self.time_in_state() > EXIT_TURN_TIME:
+                self.stop()
+                self.change_state('DRIVE')
+
+        self.show_debug(frame)
+
+    # ========================================================
+    # Road following
+    # ========================================================
+
+    def find_road_center(self, frame):
+        """!
+        @brief Finds the x position of the center of the gray road.
+        @param frame BGR image.
+        @return (center_x, mask). center_x is None if no road is visible.
+        """
+        height = frame.shape[0]
+        roi = frame[int(height * ROI_FRAC):, :]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, ROAD_LOWER, ROAD_UPPER)
+
+        M = cv2.moments(mask)
+        if M['m00'] == 0:
+            return None, mask
+        center_x = M['m10'] / M['m00']
+        return center_x, mask
+
+    def follow_road(self, frame):
+        """!
+        @brief Steers toward the road center using a PD controller.
+        @param frame BGR image.
+        """
+        road_x, mask = self.find_road_center(frame)
+
+        if road_x is None:
+            self.get_logger().warn('No road found, keeping last command')
+            return
+
+        # Positive error = road is left of the image center = turn left
+        image_center = frame.shape[1] / 2
+        error = (image_center - road_x) / image_center
+
+        now = self.now()
+        dt = now - self.last_time if self.last_time is not None else 0.0
+        self.last_time = now
+
+        p_term = KP * error
+        d_term = KD * (error - self.last_error) / dt if dt > 0 else 0.0
+        self.last_error = error
+
+        twist = Twist()
+        twist.linear.x = SPEED
+        twist.angular.z = p_term + d_term
+        self.vel_pub.publish(twist)
+
+    # ========================================================
+    # Red line
+    # ========================================================
+ 
+    def red_mask(self, frame):
+        """!
+        @brief Finds the red line in the bottom of the image.
+        @param frame BGR image.
+        @return Black/white mask of the ROI (white = red).
+        """
+        height = frame.shape[0]
+        roi = frame[int(height * ROI_FRAC):, :]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        return cv2.inRange(hsv, RED_LOWER, RED_UPPER)
+ 
+    def red_fraction(self, frame):
+        """!
+        @brief Measures how much of the ROI is red.
+        @param frame BGR image.
+        @return Fraction of ROI pixels that are red (0 to 1).
+        """
+        mask = self.red_mask(frame)
+        return np.count_nonzero(mask) / mask.size
+ 
+    def red_line_slope(self, frame):
+        """!
+        @brief Measures how tilted the red line looks.
+        @param frame BGR image.
+        @return Slope of the line: 0 = level (robot is square),
+                negative = right end higher (robot is angled right),
+                positive = left end higher (robot is angled left).
+                None if there isn't enough red to tell.
+        """
+        ys, xs = np.nonzero(self.red_mask(frame))
+        if len(xs) < 50:
+            return None
+ 
+        # Fit a straight line y = slope * x + b through all the red pixels
+        slope, b = np.polyfit(xs, ys, 1)
+        return slope
+ 
+    def square_up(self, frame):
+        """!
+        @brief Turns in place so the robot faces straight across the red line.
+        @param frame BGR image.
+        @return True once the line is level (or can't be seen).
+        """
+        slope = self.red_line_slope(frame)
+        if slope is None or abs(slope) < ALIGN_TOLERANCE:
+            return True
+ 
+        # Angled right (slope < 0) -> turn left (positive angular.z), and vice versa
+        twist = Twist()
+        twist.angular.z = -ALIGN_KP * slope
+        self.vel_pub.publish(twist)
+        return False
+
+    # ========================================================
+    # Pedestrian
+    # ========================================================
+ 
+    def measure_motion(self, frame):
+        """!
+        @brief Measures how much the image changed since the last frame.
+               Only meaningful while the robot is stopped.
+        @param frame BGR image.
+        @return Fraction of pixels that changed (0 to 1).
+        """
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        gray = cv2.GaussianBlur(gray, (5, 5), 0)    # blur so tiny noise doesn't count
+ 
+        if self.last_gray is None:
+            self.last_gray = gray
+            return 0.0
+ 
+        diff = cv2.absdiff(gray, self.last_gray)    # how much each pixel changed
+        self.last_gray = gray
+        return np.count_nonzero(diff > 25) / diff.size
+ 
+    def pedestrian_just_crossed(self, frame):
+        """!
+        @brief Decides when it's safe to cross: right after the pedestrian
+               finishes walking across (they then wait about 3 s).
+        @param frame BGR image.
+        @return True once we've seen movement and then QUIET_TIME of stillness.
+        """
+        self.motion = self.measure_motion(frame)
+ 
+        if self.motion > MOTION_FRAC:
+            self.saw_pedestrian = True
+            self.last_motion_time = self.now()
+            return False
+ 
+        still_for = self.now() - self.last_motion_time
+        return self.saw_pedestrian and still_for > QUIET_TIME
+    
+    # ========================================================
+    # Second clue board
+    # ========================================================
+
+    def time_to_look_for_board2(self):
+        """!
+        @brief Checks whether we've driven long enough after the crosswalk to
+               be next to the second clue board.
+        @return True once BOARD2_DELAY seconds have passed since crossing
+                (only once).
+        """
+        if self.board2_done or self.crosswalk_exit_time is None:
+            return False
+        return self.now() - self.crosswalk_exit_time > BOARD2_DELAY
+
+    # ========================================================
+    # Fork and truck
+    # ========================================================
+
+    def truck_just_passed(self, frame):
+        """!
+        @brief Decides when the truck has just gone past in front of us. Same idea
+               as the pedestrian, but with a bigger motion threshold so the truck
+               far away on the other side of the loop doesn't count.
+        @param frame BGR image.
+        @return True once we've seen big movement and then TRUCK_QUIET_TIME of stillness.
+        """
+        self.motion = self.measure_motion(frame)
+
+        if self.motion > TRUCK_MOTION_FRAC:
+            self.saw_truck = True
+            self.last_motion_time = self.now()
+            return False
+
+        still_for = self.now() - self.last_motion_time
+        return self.saw_truck and still_for > TRUCK_QUIET_TIME
+
+    # ========================================================
+    # Loop exit
+    # ========================================================
+
+    def time_to_exit_loop(self):
+        """!
+        @brief Checks whether we've driven long enough on the loop to be at the exit.
+        @return True once EXIT_DELAY seconds have passed since the fork turn (only once).
+        """
+        if self.exit_done or self.loop_start_time is None:
+            return False
+        return self.now() - self.loop_start_time > EXIT_DELAY
+
+    # ========================================================
+    # Clue boards
+    # ========================================================
+
+    def blue_fraction(self, frame):
+        """!
+        @brief Measures how much of the image is clue-board blue.
+        @param frame BGR image.
+        @return Fraction of pixels that are blue (0 to 1).
+        """
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, BLUE_LOWER, BLUE_UPPER)
+        return np.count_nonzero(mask) / mask.size
+
+    def board_in_view(self, frame, min_frac):
+        """!
+        @brief Checks whether a full clue board is in view and big enough to read.
+        @param frame BGR image.
+        @return True if a complete blue rectangle fills at least BOARD_STOP_AREA_FRAC of the frame.
+        """
+        return self.reader.find_board_quad(frame, min_frac) is not None
+
+    def sees_clue_board(self, frame):
+        """!
+        @brief Checks whether a clue board is close enough to stop and read.
+        @param frame BGR image.
+        @return True if a board is in view and we haven't just read one.
+        """
+        if self.now() - self.last_clue_time < CLUE_COOLDOWN:
+            return False
+        return self.board_in_view(frame, BOARD_STOP_AREA_FRAC)
+
+    def read_clue(self, frame):
+        """!
+        @brief Reads the clue text off the board in the image.
+        @param frame BGR image with a clue board in view.
+        @return The clue as a string (e.g. 'SIZE 0003'), or None if it can't be read.
+        """
+        result = self.reader.read(frame)
+        if result is None:
+            return None
+        top, bottom = result
+        return f'{top} {bottom}'
+
+    def send_clue(self, clue):
+        """!
+        @brief Sends a clue to the score tracker.
+        @param clue The clue text.
+        """
+        self.clue_id += 1
+        msg = String(data=f'{TEAM_NAME},{PASSWORD},{self.clue_id},{clue}')
+        self.score_pub.publish(msg)
+        self.get_logger().info(f'Sent clue {self.clue_id}: {clue}')
+
+    # ========================================================
+    # Debug window
+    # ========================================================
+
+    def show_debug(self, frame):
+        """!
+        @brief Shows the camera with the state, the blue and red amounts, the red
+               line slope, the ROI line and the road center (blue dot).
+        """
+        image = frame.copy()
+        height = image.shape[0]
+        roi_top = int(height * ROI_FRAC)
+        road_x, mask = self.find_road_center(frame)
+ 
+        cv2.line(image, (0, roi_top), (image.shape[1], roi_top), (0, 255, 255), 1)
+        if road_x is not None:
+            cv2.circle(image, (int(road_x), (roi_top + height) // 2), 10, (255, 0, 0), -1)
+ 
+        slope = self.red_line_slope(frame)
+        slope_text = 'none' if slope is None else f'{slope:.3f}'
+ 
+        since_cross = 'n/a' if self.crosswalk_exit_time is None else f'{self.now() - self.crosswalk_exit_time:.1f} s'
+        on_loop = 'n/a' if self.loop_start_time is None else f'{self.now() - self.loop_start_time:.1f} s'
+        found = self.reader.find_board_quad(frame, 0.0) #Look for blue rectangle of any size (>0.0)
+        board_text = 'none' if found is None else f'{found[1]:.3f}' #Publish the area fraction of board/image
+        lines = [
+            f'{self.state}  ({self.time_in_state():.1f} s)   since crossing: {since_cross} (look at {BOARD2_DELAY})',
+            f'board: {board_text} (stop at {BOARD_STOP_AREA_FRAC})',
+            f'red: {self.red_fraction(frame):.3f} (stop at {RED_FRAC})',
+            f'red slope: {slope_text} (square below {ALIGN_TOLERANCE})',
+            f'motion: {self.motion:.4f} (ped above {MOTION_FRAC}, truck above {TRUCK_MOTION_FRAC})',
+            f'seen ped: {self.saw_pedestrian}  seen truck: {self.saw_truck}',
+            f'boards read: {self.boards_read} (wait for truck after board {FORK_AFTER_BOARD})',
+            f'on loop: {on_loop} (exit at {EXIT_DELAY})',
+        ]
+        for i, text in enumerate(lines):
+            cv2.putText(image, text, (10, 30 + 30 * i),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+ 
+        cv2.imshow('camera', image)
+        #cv2.imshow('road mask', mask)
+        cv2.waitKey(1)
+
+def main(args=None):
+    """!
+    @brief Starts the node and keeps it running until Ctrl+C.
+    """
+    rclpy.init(args=args)
+    mcn = MyControllerNode()
+    try:
+        rclpy.spin(mcn)
+    except KeyboardInterrupt:
+        print("Shutting down")
+    finally:
+        mcn.stop()
+        cv2.destroyAllWindows()
+        mcn.destroy_node()
+        rclpy.shutdown()
+
+if __name__ == '__main__':
+    main()
