@@ -13,6 +13,11 @@ from sensor_msgs.msg import Image
 from geometry_msgs.msg import Twist
 from cv_bridge import CvBridge, CvBridgeError
 from std_msgs.msg import String
+from controller_pkg.clue_reader import ClueReader
+
+# Clue Reader Variables
+MODEL_PATH = '/home/fizzer/2026_competition_ws/src/controller_pkg/controller_pkg/conv_model.tflite'     
+CLUE_SETTLE_TIME = 0.5  # Wait time before reading clue
 
 # Score tracker
 TEAM_NAME = 'TeamName'
@@ -21,7 +26,7 @@ START_TIMER_MSG = String(data=f'{TEAM_NAME},{PASSWORD},0,NA')
 END_TIMER_MSG = String(data=f'{TEAM_NAME},{PASSWORD},-1,NA')
 
 # Road following
-ROI_FRAC = 0.62                # Fraction of the image (from the top) that is cut off before looking for road
+ROI_FRAC = 0.70                # Fraction of the image (from the top) that is cut off before looking for road
 ROAD_LOWER = (0, 0, 50)        # HSV
 ROAD_UPPER = (180, 40, 130)
 KP = 3.20
@@ -32,7 +37,6 @@ SPEED = 0.65                   # m/s
 BLUE_LOWER = (110, 150, 50)    # HSV
 BLUE_UPPER = (130, 255, 255)
 BLUE_FRAC = 0.016              # Fraction of the whole image
-BLUE_LOOK_RIGHT_FRAC = 0.012   # Lower than BLUE_FRAC: we already know a board is nearby
 CLUE_READ_TIME = 2.0           # s
 CLUE_COOLDOWN = 5.0            # Ignore blue this long after reading a board (s)
 
@@ -52,7 +56,7 @@ CROSS_TIME = 2.0               # s
 # Second clue board
 BOARD2_DELAY = 4.2             # Seconds of PD after crossing before we look right
 LOOK_TURN_SPEED = 0.4          # rad/s
-LOOK_MAX_TIME = 2.0            # s
+LOOK_TIME = 2.2                # s
 
 # Fork and truck
 FORK_AFTER_BOARD = 3           # Count of boards read when we reach the one right before the fork
@@ -61,13 +65,21 @@ TRUCK_QUIET_TIME = 0.5         # s
 TRUCK_TIMEOUT = 16.0           # Just over one 15 s lap
 FORK_FORWARD_SPEED = 0.65      # m/s
 FORK_APPROACH_TIME = 2.9       # Driving before waiting for the truck (s)
-FORK_FORWARD_TIME = 0.7        # Driving after the truck passes, before turning (s)
+FORK_FORWARD_TIME = 1.2        # Driving after the truck passes, before turning (s)
 FORK_TURN_SPEED = 1.0          # rad/s
-FORK_TURN_TIME = 1.57          # 90 degrees = pi/2 rad at 1 rad/s
+FORK_TURN_TIME = 1.50          # 90 deg = pi/2 rad at 1 rad/s
 
 # Loop exit
 EXIT_DELAY = 13.0              # Seconds of PD after the fork turn before we turn left out of the loop
-EXIT_TURN_TIME = 1.57          # Same 90 degree left turn as the fork, at FORK_TURN_SPEED
+EXIT_TURN_TIME = 1.57 / 2      # 45 deg left turn at FORK_TURN_SPEED
+
+# Fourth clue board
+BOARD4_DELAY = 4.0             # Seconds of PD after the exit turn before we look right
+
+# Pink line before the grass
+PINK_LOWER = (140, 100, 100)   # HSV
+PINK_UPPER = (170, 255, 255)
+PINK_FRAC = 0.100              # Fraction of the ROI only
 
 # Timing
 ROUND_LENGTH = 235.0           # End before the 240 s round is over
@@ -122,9 +134,16 @@ class MyControllerNode(Node):
         # Loop exit memory
         self.loop_start_time = None
         self.exit_done = False
+        self.exit_turn_end_time = None
 
-        # Start the round after 1 s so the publishers have time to connect
-        self.start_timer = self.create_timer(1.0, self.start_round)
+        # Fourth board memory
+        self.board4_done = False
+
+        # Load the model
+        self.reader = ClueReader(MODEL_PATH)
+
+        # Start the round after a while so the publishers have time to connect
+        self.start_timer = self.create_timer(3.0, self.start_round)
 
     # ========================================================
     # Helpers
@@ -199,6 +218,9 @@ class MyControllerNode(Node):
             elif not self.crosswalk_done and self.red_fraction(frame) > RED_FRAC:
                 self.stop()
                 self.change_state('SQUARE_UP')
+            elif self.pink_fraction(frame) > PINK_FRAC:
+                self.stop()
+                self.change_state('PINK_STOP')
             elif self.time_to_look_for_board2():
                 self.stop()
                 self.board2_done = True
@@ -207,6 +229,10 @@ class MyControllerNode(Node):
                 self.stop()
                 self.exit_done = True
                 self.change_state('EXIT_TURN')
+            elif self.time_to_look_for_board4():
+                self.stop()
+                self.board4_done = True
+                self.change_state('LOOK_RIGHT')
             else:
                 self.follow_road(frame)
  
@@ -221,7 +247,7 @@ class MyControllerNode(Node):
                 if self.look_time > 0:
                     self.change_state('TURN_BACK')      # We turned to find this board
                 elif self.boards_read == FORK_AFTER_BOARD:
-                    self.change_state('FORK_APPROACH')  # this board is right before the fork
+                    self.change_state('FORK_APPROACH')  # This board is right before the fork
                 else:
                     self.change_state('DRIVE')
  
@@ -248,13 +274,10 @@ class MyControllerNode(Node):
             twist = Twist()
             twist.angular.z = -LOOK_TURN_SPEED      # negative = turn right, in place
             self.vel_pub.publish(twist)
-            if self.blue_fraction(frame) > BLUE_LOOK_RIGHT_FRAC:
+            if self.time_in_state() > LOOK_TIME:
                 self.look_time = self.time_in_state()
                 self.stop()
                 self.change_state('READ_CLUE')
-            elif self.time_in_state() > LOOK_MAX_TIME:
-                self.look_time = self.time_in_state()
-                self.change_state('TURN_BACK')      # didn't find it, turn back anyway
 
         elif self.state == 'TURN_BACK':
             twist = Twist()
@@ -302,7 +325,11 @@ class MyControllerNode(Node):
             self.vel_pub.publish(twist)
             if self.time_in_state() > EXIT_TURN_TIME:
                 self.stop()
+                self.exit_turn_end_time = self.now()
                 self.change_state('DRIVE')
+
+        elif self.state == 'PINK_STOP':
+            self.stop()                             # Stays here for now
 
         self.show_debug(frame)
 
@@ -413,6 +440,22 @@ class MyControllerNode(Node):
         return False
 
     # ========================================================
+    # Pink line
+    # ========================================================
+
+    def pink_fraction(self, frame):
+        """!
+        @brief Measures how much of the ROI is pink.
+        @param frame BGR image.
+        @return Fraction of ROI pixels that are pink (0 to 1).
+        """
+        height = frame.shape[0]
+        roi = frame[int(height * ROI_FRAC):, :]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, PINK_LOWER, PINK_UPPER)
+        return np.count_nonzero(mask) / mask.size
+
+    # ========================================================
     # Pedestrian
     # ========================================================
  
@@ -502,6 +545,21 @@ class MyControllerNode(Node):
         return self.now() - self.loop_start_time > EXIT_DELAY
 
     # ========================================================
+    # Fourth clue board
+    # ========================================================
+
+    def time_to_look_for_board4(self):
+        """!
+        @brief Checks whether we've driven long enough after the exit turn to be
+               next to the fourth clue board.
+        @return True once BOARD4_DELAY seconds have passed since the exit turn
+                (only once).
+        """
+        if self.board4_done or self.exit_turn_end_time is None:
+            return False
+        return self.now() - self.exit_turn_end_time > BOARD4_DELAY
+
+    # ========================================================
     # Clue boards
     # ========================================================
 
@@ -529,23 +587,20 @@ class MyControllerNode(Node):
         """!
         @brief Reads the clue text off the board in the image.
         @param frame BGR image with a clue board in view.
-        @return The clue as a string (e.g. 'SIZE 0003'), or None if it can't be read.
-        @todo 1. Find the board (largest blue contour) and crop it.
-              2. Straighten it with a perspective transform.
-              3. Cut out each character.
-              4. Classify each character with your CNN.
+        @return (top, bottom) as two strings, e.g. ('SIZE', '10'), or None if it can't be read.
         """
-        return None
-
+        return self.reader.read(frame)
+ 
     def send_clue(self, clue):
         """!
-        @brief Sends a clue to the score tracker.
-        @param clue The clue text.
+        @brief Sends a clue to the score tracker. Only the bottom line (the value) is sent.
+        @param clue (top, bottom) text of the board.
         """
+        top, bottom = clue
         self.clue_id += 1
-        msg = String(data=f'{TEAM_NAME},{PASSWORD},{self.clue_id},{clue}')
+        msg = String(data=f'{TEAM_NAME},{PASSWORD},{self.clue_id},{bottom}')
         self.score_pub.publish(msg)
-        self.get_logger().info(f'Sent clue {self.clue_id}: {clue}')
+        self.get_logger().info(f'Sent clue {self.clue_id}: {bottom} (top read: {top})')
 
     # ========================================================
     # Debug window
@@ -570,15 +625,18 @@ class MyControllerNode(Node):
  
         since_cross = 'n/a' if self.crosswalk_exit_time is None else f'{self.now() - self.crosswalk_exit_time:.1f} s'
         on_loop = 'n/a' if self.loop_start_time is None else f'{self.now() - self.loop_start_time:.1f} s'
+        since_exit = 'n/a' if self.exit_turn_end_time is None else f'{self.now() - self.exit_turn_end_time:.1f} s'
         lines = [
             f'{self.state}  ({self.time_in_state():.1f} s)   since crossing: {since_cross} (look at {BOARD2_DELAY})',
             f'blue: {self.blue_fraction(frame):.3f} (stop at {BLUE_FRAC})',
-            f'red: {self.red_fraction(frame):.3f} (stop at {RED_FRAC})',
-            f'red slope: {slope_text} (square below {ALIGN_TOLERANCE})',
+            f'pink: {self.pink_fraction(frame):.3f} (stop at {PINK_FRAC})',
+            #f'red: {self.red_fraction(frame):.3f} (stop at {RED_FRAC})',
+            #f'red slope: {slope_text} (square below {ALIGN_TOLERANCE})',
             f'motion: {self.motion:.4f} (ped above {MOTION_FRAC}, truck above {TRUCK_MOTION_FRAC})',
             f'seen ped: {self.saw_pedestrian}  seen truck: {self.saw_truck}',
-            f'boards read: {self.boards_read} (wait for truck after board {FORK_AFTER_BOARD})',
+            f'boards read: {self.boards_read}',
             f'on loop: {on_loop} (exit at {EXIT_DELAY})',
+            f'since exit turn: {since_exit} (look at {BOARD4_DELAY})',
         ]
         for i, text in enumerate(lines):
             cv2.putText(image, text, (10, 30 + 30 * i),
