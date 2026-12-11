@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """!
 @file my_controller.py
-@brief Drives the robot! TODO documentation
+@brief Drives the robot for ENPH 353 2026W1 competition.
+
+Follows the gray road with a PD controller and reads each clue board with the CNN
+in clue_reader.py. The callback function runs a state machine that handles the 
+crosswalk/pedestrian, the loop fork, and the NPC truck, and the pink line. It 
+then goes off the grass path to get between the lakes and runs to the tunnel 
+using timed moves.
 """
 
 import numpy as np
@@ -14,17 +20,9 @@ from geometry_msgs.msg import Twist
 from cv_bridge import CvBridge, CvBridgeError
 from std_msgs.msg import String
 from controller_pkg.clue_reader import ClueReader
-from controller_pkg.respawn import respawn
-
-# ===========================================================================================
-# TEMPORARY TEST SWITCH
-#   True  = skip the course: at the start, respawn to the pink line and go straight to clue board 7 and the mountain
-#   False = normal full run from the start (this is the original behavior)
-# ===========================================================================================
-TEST_START_AT_BOARD7 = False
 
 # Clue Reader Variables
-MODEL_PATH = '//home/fizzer/2026_competition_ws/src/controller_pkg/controller_pkg/conv_model.tflite'     
+MODEL_PATH = '/home/fizzer/2026_competition_ws/src/controller_pkg/controller_pkg/conv_model.tflite'     
 CLUE_SETTLE_TIME = 0.5  # Wait time before reading clue
 
 # Score tracker
@@ -113,41 +111,17 @@ LAKE_FOLLOW_TIME = 10.5        # PD along the lake path before turning to face t
 LAKE_LOOK_TURN_SPEED = 0.4     # rad/s
 LAKE_LOOK_TIME = 1.2           # Right turn to get the whole sign in view (s)
 
-# Leaving the lake board: (forward speed in m/s, turn rate in rad/s, duration in s). Positive turn rate = left.
-LAKE_EXIT_MOVES = [
-    (1.0, 0.0, 1.0),           # Forward a bit
-    (0.0, 1.0, 0.9),           # Turn left
-]
-
-# Pink line before the off road portion
-TUNNEL_PINK_FRAC = 0.05        # Fraction of the ROI only. Lower than PINK_FRAC because this line is short
-TUNNEL_APPROACH_SPEED = 0.65   # m/s
-
-# Run to the tunnel from the pink line
+# Run to the tunnel after the lake board: (forward speed in m/s, turn rate in rad/s, duration in s)
 TUNNEL_MOVES = [
-    (0.0, 1.0, 1.62),          # Turn left 90 deg
-    (2.0, 0.0, 3.2),           # Forward into tunnel
-]
-
-# Clue board 7, read from the pink line before the mountain
-BOARD7_TURN_SPEED = 1.0        # rad/s
-BOARD7_TURN_TIME = 0.85        # Turn to face board 7 and back again, about 45 deg (s)
-BOARD7_TURN_BACK_TIME = 0.77
-
-MOUNTAIN_MOVES = [
-    (1.0, 0.0, 9.46),      # West 1
-    (0.0, 1.0, 1.60),      # Left 90 deg, now facing south
-    (1.0, 0.0, 7.00),      # South down the west side, about 1 m, level with the board
-    (0.0, 1.0, 1.60),      # Left 90 deg
-    (1.0, 0.0, 4.80),
-    (0.0, 1.0, 1.58),      # Left 90 deg
-    (1.0, 0.0, 4.72),
-    (0.0, 1.0, 1.58),      # Left 90 deg
-    (1.0, 0.0, 1.10),
+    (1.0, 0.0, 1.0),           # Forward a bit
+    (0.0, 1.0, 0.7),           # Turn left
+    (1.0, 0.0, 2.0),           # Forward
+    (0.0, 1.0, 1.0),           # Turn left to face tunnel
+    (1.0, 0.0, 8.2),           # Speed to the base of tunnel
 ]
 
 # Timing
-ROUND_LENGTH = 235.0           # End before the 240 s round is over
+ROUND_LENGTH = 200.0           # End before the 240 s round is over
 
 # CLUE IDS
 clues = {"SIZE": 1, "VICTIM": 2, "CRIME" : 3, "TIME" : 4, "PLACE" : 5, "MOTIVE": 6, "WEAPON": 7, "BANDIT": 8}
@@ -214,12 +188,6 @@ class MyControllerNode(Node):
         # Lake memory
         self.lake_started = False
 
-        # Board 7 memory
-        self.board7_started = False
-
-        # Mountain memory
-        self.mountain_done = False
-
         # Load the model
         self.reader = ClueReader(MODEL_PATH)
 
@@ -237,13 +205,7 @@ class MyControllerNode(Node):
         self.start_timer.cancel()
         self.score_pub.publish(START_TIMER_MSG)
         self.round_start_time = self.now()
-        if TEST_START_AT_BOARD7:
-            self.do_respawn("line_3")
-            self.stop()
-            self.board7_started = True
-            self.change_state('BOARD7_LOOK')
-        else:
-            self.change_state('DRIVE')
+        self.change_state('DRIVE')
 
     def now(self):
         """!
@@ -280,27 +242,6 @@ class MyControllerNode(Node):
         self.stop()
         self.score_pub.publish(END_TIMER_MSG)
         self.change_state('DONE')
-
-    def run_moves(self, moves):
-        """!
-        @brief Drives a list of timed moves one after another, using the time in the current state.
-        @param moves List of (forward speed, turn rate, duration) tuples.
-        @return True once every move is finished (nothing is published then), otherwise False.
-        """
-        t = self.time_in_state()
-        for speed, turn, duration in moves:
-            if t < duration:                            # We are in this move
-                twist = Twist()
-                twist.linear.x = speed
-                twist.angular.z = turn
-                self.vel_pub.publish(twist)
-                return False
-            t -= duration                               # Already finished this move, look at the next one
-        return True
-
-    def do_respawn(self, name="line_1"):
-        ok = respawn(name)
-        self.get_logger().info(f"respawn {name}: {ok}")
 
     # ========================================================
     # Main loop: runs every time a camera frame arrives
@@ -366,14 +307,10 @@ class MyControllerNode(Node):
                 self.boards_read += 1
                 if self.look_time > 0:
                     self.change_state('TURN_BACK')      # We turned to find this board
-                elif self.mountain_done:
-                    self.end_round()                    # This was the last board
-                elif self.board7_started:
-                    self.change_state('BOARD7_TURN_BACK')   # This was board 7, now turn back and start the mountain
                 elif self.boards_read == FORK_AFTER_BOARD:
                     self.change_state('FORK_APPROACH')  # This board is right before the fork
                 elif self.lake_started:
-                    self.change_state('LAKE_EXIT')      # This was the lake board, now head for the pink line before the tunnel
+                    self.change_state('TUNNEL_RUN')     # This was the lake board, now run to the tunnel
                 elif self.pink_done:
                     self.lake_started = True
                     self.change_state('LAKE_SWERVE')    # This was the board after the pink line, now head for the lake
@@ -499,53 +436,19 @@ class MyControllerNode(Node):
                 self.stop()
                 self.change_state('READ_CLUE')          # lake_started is set, so the tunnel run follows this read
 
-        elif self.state == 'LAKE_EXIT':
-            if self.run_moves(LAKE_EXIT_MOVES):
-                self.change_state('TUNNEL_APPROACH')
-
-        elif self.state == 'TUNNEL_APPROACH':
-            if self.pink_fraction(frame) > TUNNEL_PINK_FRAC:
-                self.stop()
-                self.change_state('TUNNEL_SQUARE_UP')
-            else:
-                twist = Twist()
-                twist.linear.x = TUNNEL_APPROACH_SPEED  # Straight ahead until we see the pink line
-                self.vel_pub.publish(twist)
-
-        elif self.state == 'TUNNEL_SQUARE_UP':
-            if self.square_up_to_pink(frame):
-                self.stop()
-                self.change_state('TUNNEL_RUN')
-
         elif self.state == 'TUNNEL_RUN':
-            if self.run_moves(TUNNEL_MOVES):
-                self.do_respawn("line_3")
-                self.stop()                             # Don't keep the last move's speed after the respawn
-                self.board7_started = True
-                self.change_state('BOARD7_LOOK')
+            t = self.time_in_state()
+            for speed, turn, duration in TUNNEL_MOVES:
+                if t < duration:                        # We are in this move
+                    twist = Twist()
+                    twist.linear.x = speed
+                    twist.angular.z = turn
+                    self.vel_pub.publish(twist)
+                    break
+                t -= duration                           # Already finished this move, look at the next one
+            else:
+                self.end_round()                        # Finished every move, we are at the tunnel
 
-        elif self.state == 'BOARD7_LOOK':
-            twist = Twist()
-            twist.angular.z = BOARD7_TURN_SPEED         # positive = turn left, in place
-            self.vel_pub.publish(twist)
-            if self.time_in_state() > BOARD7_TURN_TIME:
-                self.stop()
-                self.change_state('READ_CLUE')
-
-        elif self.state == 'BOARD7_TURN_BACK':
-            twist = Twist()
-            twist.angular.z = -BOARD7_TURN_SPEED        # negative = turn right, in place
-            self.vel_pub.publish(twist)
-            if self.time_in_state() > BOARD7_TURN_BACK_TIME:
-                self.stop()
-                self.change_state('MOUNTAIN_RUN')
-
-        elif self.state == 'MOUNTAIN_RUN':
-            if self.run_moves(MOUNTAIN_MOVES):
-                self.stop()
-                self.mountain_done = True
-                self.change_state('READ_CLUE')          # Read the last board, then the round ends
-        
         self.show_debug(frame)
 
     # ========================================================
@@ -710,54 +613,17 @@ class MyControllerNode(Node):
     # Pink line
     # ========================================================
 
-    def pink_mask(self, frame):
-        """!
-        @brief Finds the pink line in the bottom of the image.
-        @param frame BGR image.
-        @return Black/white mask of the ROI (white = pink).
-        """
-        height = frame.shape[0]
-        roi = frame[int(height * ROI_FRAC):, :]
-        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        return cv2.inRange(hsv, PINK_LOWER, PINK_UPPER)
-
     def pink_fraction(self, frame):
         """!
         @brief Measures how much of the ROI is pink.
         @param frame BGR image.
         @return Fraction of ROI pixels that are pink (0 to 1).
         """
-        mask = self.pink_mask(frame)
+        height = frame.shape[0]
+        roi = frame[int(height * ROI_FRAC):, :]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, PINK_LOWER, PINK_UPPER)
         return np.count_nonzero(mask) / mask.size
-
-    def pink_line_slope(self, frame):
-        """!
-        @brief Measures how tilted the pink line looks, same as red_line_slope.
-        @param frame BGR image.
-        @return Slope of the line (0 = level). None if there isn't enough pink to tell.
-        """
-        ys, xs = np.nonzero(self.pink_mask(frame))
-        if len(xs) < 50:
-            return None
-
-        slope, b = np.polyfit(xs, ys, 1)
-        return slope
-
-    def square_up_to_pink(self, frame):
-        """!
-        @brief Turns in place so the robot faces straight across the pink line.
-        @param frame BGR image.
-        @return True once the line is level (or can't be seen).
-        """
-        slope = self.pink_line_slope(frame)
-        if slope is None or abs(slope) < ALIGN_TOLERANCE:
-            return True
-
-        # Angled right (slope < 0) -> turn left (positive angular.z), and vice versa
-        twist = Twist()
-        twist.angular.z = -ALIGN_KP * slope
-        self.vel_pub.publish(twist)
-        return False
 
     # ========================================================
     # Pedestrian
@@ -939,14 +805,14 @@ class MyControllerNode(Node):
         lines = [
             f'{self.state}  ({self.time_in_state():.1f} s)   since crossing: {since_cross} (look at {BOARD2_DELAY})',
             f'blue: {self.blue_fraction(frame):.3f} (stop at {BLUE_FRAC})',
-            f'pink: {self.pink_fraction(frame):.3f} (stop at {TUNNEL_PINK_FRAC if self.lake_started else PINK_FRAC})',
-            #f'red: {self.red_fraction(frame):.3f} (stop at {RED_FRAC})',
-            #f'red slope: {slope_text} (square below {ALIGN_TOLERANCE})',
-            #f'motion: {self.motion:.4f} (ped above {MOTION_FRAC}, truck above {TRUCK_MOTION_FRAC})',
+            f'pink: {self.pink_fraction(frame):.3f} (stop at {PINK_FRAC})',
+            f'red: {self.red_fraction(frame):.3f} (stop at {RED_FRAC})',
+            f'red slope: {slope_text} (square below {ALIGN_TOLERANCE})',
+            f'motion: {self.motion:.4f}',
             f'seen ped: {self.saw_pedestrian}  seen truck: {self.saw_truck}',
             f'boards read: {self.boards_read}',
-            #f'on loop: {on_loop} (exit at {EXIT_DELAY})',
-            #f'since exit turn: {since_exit} (look at {BOARD4_DELAY})',
+            f'on loop: {on_loop} (exit at {EXIT_DELAY})',
+            f'since exit turn: {since_exit} (look at {BOARD4_DELAY})',
         ]
         for i, text in enumerate(lines):
             cv2.putText(image, text, (10, 30 + 30 * i),

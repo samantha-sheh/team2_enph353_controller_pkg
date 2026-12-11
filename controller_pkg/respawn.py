@@ -4,7 +4,7 @@ WORLD = "fast_world"
 ROBOT = "my_robot"
 
 RESPAWN_POINTS = {
-    "line_3": {"x": 4.0588, "y": 2.3061, "qz": 0.99991421, "qw": -0.01309848},
+    "line_3": {"x": 4.1200, "y": 2.3061, "qz": 0.99991421, "qw": -0.01309848},
     # add the rest as you record them
 }
 
